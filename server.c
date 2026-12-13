@@ -2,22 +2,21 @@
 #include "output.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
 enum { PEERS = 32, OBS_MAX = PEERS - 3, WAIT = -1, OBS = 2, TX_N = 2 * (HDR + MSG_N), END_N = 1024 };
 
 typedef struct {
-    int fd, role, job, close, half;
-    long long due;
-    size_t rxn, sent, txn;
-    unsigned char rx[HDR + PLAN_N];
+    struct sockaddr_in addr;
+    uint32_t id, seq;
+    int role, job, close;
+    long long due, seen, retry;
+    size_t part, left, sent, txn;
     unsigned char tx[TX_N];
 } Peer;
 
@@ -28,19 +27,10 @@ typedef struct {
     unsigned char job[JOB_N];
     unsigned char view[MSG_N];
     size_t jn, vn;
-    int fd, out, active, ready[2], workers[2];
+    int fd, out, active, ready[2], workers[2], end;
+    struct { uint32_t id; long long due; } old[PEERS * 2];
+    unsigned tail;
 } Srv;
-
-static long long ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
-}
-
-static int nonblock(int fd) {
-    int fl = fcntl(fd, F_GETFL);
-    return fl >= 0 && fcntl(fd, F_SETFL, fl | O_NONBLOCK) == 0;
-}
 
 static void obs_send(Srv *s, unsigned type, const void *buf, size_t n);
 
@@ -56,13 +46,15 @@ static void drop(Srv *s, int i) {
     if (p->role == 0 || p->role == 1) {
         s->workers[p->role] = -1;
         s->ready[p->role] = 0;
-        if (s->fd >= 0) side_status(s, p->role, "отключилась");
+        if (!s->end) side_status(s, p->role, "отключилась");
     }
-    close(p->fd);
-    p->fd = -1;
+    unsigned j = s->tail++ % (PEERS * 2);
+    s->old[j].id = p->id;
+    s->old[j].due = ms() + LEASE;
+    p->id = 0;
 }
 
-/* Сохраняем границы сообщений при частичной записи в сокет */
+/* Очередь хранит сообщения до подтверждения доставки */
 static int queue(Peer *p, unsigned type, const void *buf, size_t n) {
     size_t cap = sizeof(p->tx) - (type == END || type == ERR ? 0 : END_N);
     if (p->sent == p->txn) p->sent = p->txn = 0;
@@ -92,148 +84,149 @@ static void job_send(Srv *s, int i) {
         return;
     }
     p->job = 1;
-    p->due = ms() + 5000;
+    p->due = ms() + LEASE;
 }
 
-static void msg_recv(Srv *s, int i, unsigned type, size_t n) {
+static void join(Srv *s, int i, unsigned char ch) {
     Peer *p = &s->peer[i];
-    const unsigned char *buf = p->rx + HDR;
-    if (p->role == WAIT && type == HELLO && n == 1) {
-        int role = buf[0] == 'O' ? OBS : (int) buf[0] - 'A';
-        if (buf[0] != 'A' && buf[0] != 'B' && buf[0] != 'O') {
-            reject(p, "Неизвестная роль\n");
+    int role = ch == 'O' ? OBS : (int) ch - 'A';
+    if (ch != 'A' && ch != 'B' && ch != 'O') {
+        reject(p, "Неизвестная роль\n");
+        return;
+    }
+    if (role != OBS && s->workers[role] >= 0) {
+        reject(p, "Сторона уже подключена\n");
+        return;
+    }
+    if (role == OBS) {
+        int cnt = 0;
+        for (int j = 0; j < PEERS; ++j) cnt += s->peer[j].id && s->peer[j].role == OBS;
+        if (cnt >= OBS_MAX) {
+            reject(p, "Достигнут предел подключений наблюдателей\n");
             return;
         }
-        if (role != OBS && s->workers[role] >= 0) {
-            reject(p, "Сторона уже подключена\n");
-            return;
-        }
-        if (role == OBS) {
-            int cnt = 0;
-            for (int j = 0; j < PEERS; ++j) {
-                cnt += s->peer[j].fd >= 0 && s->peer[j].role == OBS;
-            }
-            if (cnt >= OBS_MAX) {
-                reject(p, "Достигнут предел подключений наблюдателей\n");
-                return;
-            }
-        }
-        p->role = role;
-        p->due = 0;
-        if (role == OBS) {
-            if (!queue(p, VIEW, s->view, s->vn)) drop(s, i);
-        } else {
-            s->workers[role] = i;
-            side_status(s, role, "подключилась");
-            if (s->active) job_send(s, i);
-        }
-        return;
     }
-    if (p->job && type == PLANS && plan_read(buf, n, s->b, p->role, s->plan)) {
-        s->ready[p->role] = 1;
-        p->job = 0;
-        p->due = 0;
-        dprintf(STDOUT_FILENO, "Такт %llu: получен план стороны %c\n",
-                s->b->step + 1, 'A' + p->role);
-        return;
+    p->role = role;
+    if (role == OBS) {
+        if (!queue(p, VIEW, s->view, s->vn)) drop(s, i);
+    } else {
+        s->workers[role] = i;
+        side_status(s, role, "подключилась");
+        if (s->active) job_send(s, i);
     }
-    reject(p, "Некорректное сообщение\n");
 }
 
-static void peer_read(Srv *s, int i) {
+static void peer_plan(Srv *s, int i, const Pkt *pk) {
     Peer *p = &s->peer[i];
-    size_t n = p->rxn < HDR ? HDR - p->rxn : HDR + net_get(p->rx + 4) - p->rxn;
-    ssize_t k = recv(p->fd, p->rx + p->rxn, n, 0);
-    if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
-    if (k <= 0) {
-        drop(s, i);
+    if (p->role < 0 || p->role == OBS || pk->n < 8) return;
+    unsigned long long step = (unsigned long long) net_get(pk->buf) << 32 | net_get(pk->buf + 4);
+    if (step <= s->b->step || (!p->job && step == s->b->step + 1 && s->ready[p->role])) {
+        pkt_send(s->fd, &p->addr, p->id, GOT, 0, pk->buf, 8);
         return;
     }
-    p->rxn += (size_t) k;
-    if (p->rxn < HDR) return;
-    n = net_get(p->rx + 4);
-    if (n > PLAN_N) {
-        reject(p, "Сообщение слишком велико\n");
+    if (!p->job || step != s->b->step + 1) return;
+    if (!plan_read(pk->buf, pk->n, s->b, p->role, s->plan)) {
+        reject(p, "Некорректный план\n");
         return;
     }
-    if (p->rxn < HDR + n) return;
-    msg_recv(s, i, net_get(p->rx), n);
-    p->rxn = 0;
+    pkt_send(s->fd, &p->addr, p->id, GOT, 0, pk->buf, 8);
+    s->ready[p->role] = 1;
+    p->job = 0;
+    p->due = 0;
+    dprintf(STDOUT_FILENO, "Такт %llu: получен план стороны %c\n",
+            step, 'A' + p->role);
 }
 
-static void peer_write(Srv *s, int i) {
-    Peer *p = &s->peer[i];
-    ssize_t k = send(p->fd, p->tx + p->sent, p->txn - p->sent, MSG_NOSIGNAL);
-    if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
-    if (k <= 0) {
-        drop(s, i);
-        return;
+static int peer_find(Srv *s, const struct sockaddr_in *addr, uint32_t id) {
+    for (int i = 0; i < PEERS; ++i) {
+        Peer *p = &s->peer[i];
+        if (p->id == id && p->addr.sin_port == addr->sin_port
+            && p->addr.sin_addr.s_addr == addr->sin_addr.s_addr) return i;
     }
-    p->sent += (size_t) k;
+    return -1;
 }
 
-static void peer_add(Srv *s) {
-    int fd = accept(s->fd, NULL, NULL);
-    if (fd < 0) return;
-    if (!net_nodelay(fd) || !nonblock(fd)) {
-        close(fd);
-        return;
+static int peer_add(Srv *s, const struct sockaddr_in *addr, const Pkt *pk, long long now) {
+    for (unsigned j = 0; j < PEERS * 2; ++j) {
+        if (s->old[j].id == pk->id && s->old[j].due > now) return -1;
     }
     for (int i = 0; i < PEERS; ++i) {
         Peer *p = &s->peer[i];
-        if (p->fd >= 0) continue;
-        p->fd = fd;
+        if (p->id) continue;
+        p->addr = *addr;
+        p->id = pk->id;
+        p->seq = 1;
         p->role = WAIT;
-        p->job = p->close = p->half = 0;
-        p->rxn = p->sent = p->txn = 0;
-        p->due = ms() + 5000;
-        return;
+        p->job = p->close = 0;
+        p->due = p->retry = 0;
+        p->seen = now;
+        p->part = p->left = p->sent = p->txn = 0;
+        join(s, i, pk->buf[0]);
+        return p->id ? i : -1;
     }
-    close(fd);
+    return -1;
 }
 
-static int net_poll(Srv *s, int wait, int end) {
-    struct pollfd fds[PEERS + 1] = {{.fd = s->fd, .events = POLLIN}};
-    for (int i = 0; i < PEERS; ++i) {
-        Peer *p = &s->peer[i];
-        short ev = end || !p->close ? POLLIN : 0;
-        if (p->sent < p->txn) ev |= POLLOUT;
-        fds[i + 1] = (struct pollfd) {.fd = p->fd, .events = ev};
+static void peer_read(Srv *s, long long now) {
+    struct sockaddr_in addr;
+    Pkt pk;
+    if (!pkt_read(s->fd, &addr, &pk)) return;
+    int i = peer_find(s, &addr, pk.id);
+    if (i < 0 && !s->end && pk.kind == JOIN && pk.n == 1) i = peer_add(s, &addr, &pk, now);
+    if (i < 0) return;
+    Peer *p = &s->peer[i];
+    p->seen = now;
+    if (pk.kind == ACK && !pk.n && p->part && pk.seq == p->seq) {
+        p->sent += p->part;
+        p->left -= p->part;
+        p->part = 0;
+        p->retry = 0;
+        ++p->seq;
+        if (p->close && p->sent == p->txn) {
+            for (int j = 0; j < 3; ++j) pkt_send(s->fd, &p->addr, p->id, CLOSED, pk.seq, NULL, 0);
+            drop(s, i);
+        }
+    } else if (pk.kind == LEAVE && !pk.n) {
+        drop(s, i);
+    } else if (pk.kind == PING || pk.kind == JOIN) {
+        pkt_send(s->fd, &p->addr, p->id, PONG, 0, NULL, 0);
+    } else if (!s->end && !p->close && pk.kind == REPLY && pk.n <= PLAN_N) {
+        peer_plan(s, i, &pk);
     }
-    if (poll(fds, PEERS + 1, wait) < 0) return errno == EINTR;
+}
+
+static void peer_send(Srv *s, Peer *p, long long now) {
+    if (p->sent == p->txn || now < p->retry) return;
+    if (!p->part) {
+        if (!p->left) p->left = HDR + net_get(p->tx + p->sent + 4);
+        p->part = p->left < PART_N ? p->left : PART_N;
+    }
+    pkt_send(s->fd, &p->addr, p->id, DATA, p->seq, p->tx + p->sent, p->part);
+    p->retry = now + RETRY;
+}
+
+static int net_poll(Srv *s, int wait) {
     long long now = ms();
     for (int i = 0; i < PEERS; ++i) {
         Peer *p = &s->peer[i];
-        short ev = fds[i + 1].revents;
-        if (p->fd < 0) continue;
-        if (ev & (POLLERR | POLLHUP | POLLNVAL)) {
+        if (!p->id) continue;
+        if ((p->close && p->sent == p->txn) || (p->due && now >= p->due)
+            || now - p->seen >= LEASE) {
             drop(s, i);
             continue;
         }
-        if (ev & POLLIN) {
-            if (end) {
-                unsigned char buf[PLAN_N + HDR];
-                ssize_t n = recv(p->fd, buf, sizeof(buf), 0);
-                if (!n || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-                    drop(s, i);
-                    continue;
-                }
-            } else {
-                peer_read(s, i);
-            }
-        }
-        if (p->fd >= 0 && (ev & POLLOUT)) peer_write(s, i);
-        if (p->fd < 0) continue;
-        if ((p->due && now >= p->due) || (!end && p->close && p->sent == p->txn)) {
-            drop(s, i);
-        } else if (end && !p->half && p->sent == p->txn) {
-            /* После итогов закрываем запись и ждём, пока клиент закроет сокет */
-            if (shutdown(p->fd, SHUT_WR) < 0) drop(s, i);
-            else p->half = 1;
-        }
+        peer_send(s, p, now);
+        if (p->sent != p->txn && p->retry - now < wait) wait = (int) (p->retry - now);
     }
-    if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return 0;
-    if (fds[0].revents & POLLIN) peer_add(s);
+    struct pollfd fd = {.fd = s->fd, .events = POLLIN};
+    if (poll(&fd, 1, wait) < 0) return errno == EINTR;
+    if (fd.revents & (POLLHUP | POLLNVAL)) return 0;
+    if (fd.revents & POLLERR) {
+        int err;
+        socklen_t len = sizeof(err);
+        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &len) < 0) return 0;
+    }
+    if (fd.revents & POLLIN) peer_read(s, ms());
     return 1;
 }
 
@@ -259,7 +252,7 @@ static int view_read(Srv *s, size_t *n) {
 static void obs_send(Srv *s, unsigned type, const void *buf, size_t n) {
     for (int i = 0; i < PEERS; ++i) {
         Peer *p = &s->peer[i];
-        if (p->fd >= 0 && p->role == OBS && !p->close && !queue(p, type, buf, n)) drop(s, i);
+        if (p->id && p->role == OBS && !p->close && !queue(p, type, buf, n)) drop(s, i);
     }
 }
 
@@ -301,10 +294,11 @@ static void finish(Srv *s, End end) {
     char msg[160];
     size_t len = (size_t) snprintf(msg, sizeof(msg), "Бой завершён: %s\n", out_end(end));
     unsigned type = end == FAIL ? ERR : END;
-    long long due = ms() + 2000;
+    s->end = 1;
+    long long due = ms() + LEASE;
     for (int i = 0; i < PEERS; ++i) {
         Peer *p = &s->peer[i];
-        if (p->fd < 0) continue;
+        if (!p->id) continue;
         if (!p->close) {
             if (p->role == OBS && ok) queue(p, type, s->view, n);
             else queue(p, type, msg, len);
@@ -314,18 +308,17 @@ static void finish(Srv *s, End end) {
     }
     while (ms() < due) {
         int left = 0;
-        for (int i = 0; i < PEERS; ++i) left += s->peer[i].fd >= 0;
-        if (!left || !net_poll(s, 50, 1)) break;
+        for (int i = 0; i < PEERS; ++i) left += s->peer[i].id != 0;
+        if (!left || !net_poll(s, 50)) break;
     }
-    for (int i = 0; i < PEERS; ++i) if (s->peer[i].fd >= 0) drop(s, i);
+    for (int i = 0; i < PEERS; ++i) if (s->peer[i].id != 0) drop(s, i);
 }
 
 int net_run(const char *ip, const char *port, Battle *b, const Cfg *cfg, const char *log, const char *src,
             const volatile sig_atomic_t *stop) {
     int fd = net_open(ip, port, 1);
-    if (fd < 0 || !nonblock(fd)) {
+    if (fd < 0) {
         dprintf(STDERR_FILENO, "Не удалось открыть сервер %s:%s: %s\n", ip, port, strerror(errno));
-        if (fd >= 0) close(fd);
         return 1;
     }
     FILE *out = tmpfile();
@@ -348,7 +341,6 @@ int net_run(const char *ip, const char *port, Battle *b, const Cfg *cfg, const c
     s->out = fileno(out);
     s->b = b;
     s->workers[0] = s->workers[1] = -1;
-    for (int i = 0; i < PEERS; ++i) s->peer[i].fd = -1;
     dprintf(STDOUT_FILENO, "Сервер готов на %s:%s, ожидает стороны A и B\n", ip, port);
     End end = view_field(s) ? battle_end(b, cfg) : FAIL;
     long long next = ms() + cfg->delay;
@@ -359,7 +351,7 @@ int net_run(const char *ip, const char *port, Battle *b, const Cfg *cfg, const c
             long long left = next - ms();
             wait = left <= 0 ? 0 : left < wait ? (int) left : wait;
         }
-        if (!net_poll(s, wait, 0)) {
+        if (!net_poll(s, wait)) {
             end = FAIL;
             break;
         }
@@ -372,9 +364,8 @@ int net_run(const char *ip, const char *port, Battle *b, const Cfg *cfg, const c
         }
     }
     if (*stop && end == RUN) end = STOP;
-    close(fd);
-    s->fd = -1;
     finish(s, end);
+    close(fd);
     int ok = out_stats(logfd, b, end);
     if (close(logfd) < 0) ok = 0;
     fclose(out);

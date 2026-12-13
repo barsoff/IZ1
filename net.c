@@ -3,10 +3,10 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
-#include <netinet/tcp.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 void net_put(unsigned char *buf, uint32_t val) {
@@ -20,9 +20,10 @@ uint32_t net_get(const unsigned char *buf) {
     return ntohl(val);
 }
 
-int net_nodelay(int fd) {
-    int one = 1;
-    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0;
+long long ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
 }
 
 int net_open(const char *ip, const char *port, int server) {
@@ -33,13 +34,10 @@ int net_open(const char *ip, const char *port, int server) {
         return -1;
     }
     addr.sin_port = htons((uint16_t) pn);
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
-    int one = 1;
-    int ok = server ? setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0
-                       && bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0
-                       && listen(fd, 32) == 0
-                    : net_nodelay(fd) && connect(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0;
+    int ok = server ? bind(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0
+                    : connect(fd, (struct sockaddr *) &addr, sizeof(addr)) == 0;
     if (!ok) {
         int err = errno;
         close(fd);
@@ -49,39 +47,30 @@ int net_open(const char *ip, const char *port, int server) {
     return fd;
 }
 
-static int send_all(int fd, const unsigned char *buf, size_t n) {
-    while (n) {
-        ssize_t k = send(fd, buf, n, MSG_NOSIGNAL);
-        if (k <= 0) return 0;
-        buf += k;
-        n -= (size_t) k;
-    }
-    return 1;
+/* Дейтаграмма содержит идентификатор сеанса, тип и номер части */
+void pkt_send(int fd, const struct sockaddr_in *addr, uint32_t id, unsigned kind,
+              uint32_t seq, const void *buf, size_t n) {
+    if (n > PART_N) return;
+    unsigned char msg[PK_N];
+    net_put(msg, 0x495a3501);
+    net_put(msg + 4, id);
+    net_put(msg + 8, kind);
+    net_put(msg + 12, seq);
+    if (n) memcpy(msg + PK_HDR, buf, n);
+    sendto(fd, msg, PK_HDR + n, 0, (const struct sockaddr *) addr, addr ? sizeof(*addr) : 0);
 }
 
-int net_send(int fd, unsigned type, const void *buf, size_t n) {
-    unsigned char hdr[HDR];
-    net_put(hdr, type);
-    net_put(hdr + 4, (uint32_t) n);
-    return send_all(fd, hdr, sizeof(hdr)) && send_all(fd, buf, n);
-}
-
-static int read_all(int fd, unsigned char *buf, size_t n) {
-    while (n) {
-        ssize_t k = recv(fd, buf, n, 0);
-        if (k <= 0) return 0;
-        buf += k;
-        n -= (size_t) k;
-    }
-    return 1;
-}
-
-int net_read(int fd, unsigned *type, void *buf, size_t cap, size_t *n) {
-    unsigned char hdr[HDR];
-    if (!read_all(fd, hdr, sizeof(hdr))) return 0;
-    *type = net_get(hdr);
-    *n = net_get(hdr + 4);
-    return *n <= cap && read_all(fd, buf, *n);
+int pkt_read(int fd, struct sockaddr_in *addr, Pkt *pk) {
+    unsigned char msg[PK_N];
+    socklen_t len = sizeof(*addr);
+    ssize_t n = recvfrom(fd, msg, sizeof(msg), MSG_TRUNC, (struct sockaddr *) addr, addr ? &len : NULL);
+    if (n < PK_HDR || n > PK_N || net_get(msg) != 0x495a3501) return 0;
+    pk->id = net_get(msg + 4);
+    pk->kind = net_get(msg + 8);
+    pk->seq = net_get(msg + 12);
+    pk->n = (size_t) n - PK_HDR;
+    memcpy(pk->buf, msg + PK_HDR, pk->n);
+    return pk->id != 0;
 }
 
 /* Передаём только поля, нужные для расчёта намерений */
